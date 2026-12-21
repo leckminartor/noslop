@@ -122,9 +122,12 @@
 </footer>
 <script>
 const $ = s => document.querySelector(s);
+// filenames come from the user -> never interpolate them raw into innerHTML
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const status = $('#status');
 const drop = $('#drop'), fileInput = $('#file'), go = $('#go');
-let jobId = null, poll = null;
+let jobId = null, poll = null, pollFails = 0;
 
 async function initVersion() {
   try {
@@ -141,11 +144,25 @@ async function initVersion() {
 }
 initVersion();
 
+// file chosen by click OR by drag & drop (drag & drop never fills <input type=file> reliably)
+let pickedFile = null;
+function setPickedFile(f) {
+  pickedFile = f || null;
+  delete go.dataset.source;   // a new file replaces a previous library selection
+  activeSid = null;
+  go.disabled = !pickedFile;
+  status.textContent = pickedFile ? pickedFile.name : '';
+}
+
 drop.onclick = () => fileInput.click();
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files.length) { go.disabled = false; status.textContent = e.dataTransfer.files[0].name; } };
-fileInput.onchange = () => { if (fileInput.files.length) { go.disabled = false; status.textContent = fileInput.files[0].name; delete go.dataset.source; activeSid = null; } };
+drop.ondrop = e => {
+  e.preventDefault(); drop.classList.remove('over');
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) setPickedFile(f);
+};
+fileInput.onchange = () => { if (fileInput.files.length) setPickedFile(fileInput.files[0]); };
 
 // ---------------- source library ----------------
 let libAudio = null;   // single floating preview player element
@@ -160,9 +177,9 @@ function renderLibrary(items) {
   const wrap = document.getElementById('libwrap'), box = document.getElementById('lib');
   wrap.classList.toggle('hidden', !items.length);
   box.innerHTML = items.map(it => `
-    <div class="lib-item" data-sid="${it.id}">
-      <span class="nm" title="${it.filename}">${it.filename}</span>
-      <span class="meta">${it.duration_s}s · ${(it.sr/1000).toFixed(1)} kHz · ${it.format}</span>
+    <div class="lib-item" data-sid="${esc(it.id)}">
+      <span class="nm" title="${esc(it.filename)}">${esc(it.filename)}</span>
+      <span class="meta">${esc(it.duration_s)}s · ${esc((it.sr/1000).toFixed(1))} kHz · ${esc(it.format)}</span>
       <button class="preview" title="listen to the original">▶</button>
       <button class="rerun">Process again</button>
       <button class="del" title="remove from library">✕</button>
@@ -179,8 +196,9 @@ function renderLibrary(items) {
       libAudio.play();
     };
     row.querySelector('.del').onclick = async () => {
+      stopPreview();   // the preview player lives inside the row being removed
       await fetch('/api/library/' + sid, { method: 'DELETE' });
-      if (activeSid === sid) { activeSid = null; document.getElementById('resCard').classList.add('hidden'); status.textContent = ''; go.disabled = fileInput.files.length === 0; }
+      if (activeSid === sid) { activeSid = null; delete go.dataset.source; document.getElementById('resCard').classList.add('hidden'); status.textContent = pickedFile ? pickedFile.name : ''; go.disabled = !pickedFile; }
       loadLibrary();
     };
     row.querySelector('.rerun').onclick = () => {
@@ -220,10 +238,10 @@ function renderResults(sid, items) {
     const d = (it.hf_before != null && it.hf_after != null)
       ? ` · sizzle ${it.hf_before.toFixed(3)} → ${it.hf_after.toFixed(3)}` : '';
     return `
-    <div class="res-item" data-jid="${it.jid}">
-      <span class="tag">${it.mode}</span>
-      <span class="tag">${it.preset}</span>
-      <span class="meta">${it.ts} · ${it.duration_s}s · ${it.processing_s}s${d}</span>
+    <div class="res-item" data-jid="${esc(it.jid)}">
+      <span class="tag">${esc(it.mode)}</span>
+      <span class="tag">${esc(it.preset)}</span>
+      <span class="meta">${esc(it.ts)} · ${esc(it.duration_s)}s · ${esc(it.processing_s)}s${d}</span>
       <button class="showres">Show</button>
       <button class="dlres">Download</button>
       <button class="del" title="delete this result">✕</button>
@@ -237,8 +255,8 @@ function renderResults(sid, items) {
       row.classList.add('active');
       $('#player').src = '/api/results/' + jid + '/download';
       $('#dl').href = '/api/results/' + jid + '/download';
-      $('#nowPlaying').innerHTML = 'Now playing: <b>' + (libName(sid) || '') + '</b> · ' +
-        it.mode + ' / ' + it.preset + ' · from results';
+      $('#nowPlaying').innerHTML = 'Now playing: <b>' + esc(libName(sid) || '') + '</b> · ' +
+        esc(it.mode) + ' / ' + esc(it.preset) + ' · from results';
       $('#resultCard').classList.remove('hidden');
       $('#player').play();
     };
@@ -295,8 +313,9 @@ go.onclick = async () => {
       fd.append('mode', $('#mode').value);
       r = await fetch('/api/jobs/source/' + activeSid, { method: 'POST', body: fd });
     } else {
+      if (!pickedFile) { status.textContent = 'choose an audio file first'; go.disabled = false; return; }
       const fd = new FormData();
-      fd.append('file', fileInput.files[0]);
+      fd.append('file', pickedFile, pickedFile.name);
       fd.append('preset', $('#preset').value);
       fd.append('mode', $('#mode').value);
       status.textContent = 'uploading…';
@@ -306,6 +325,7 @@ go.onclick = async () => {
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || 'upload failed');
     jobId = j.id;
+    pollFails = 0;
     $('#barwrap').classList.remove('hidden');
     poll = setInterval(check, 500);
   } catch (e) { status.textContent = 'error: ' + e.message; go.disabled = false; }
@@ -328,7 +348,7 @@ function delta(after, before, unit, goodDown) {
 
 function show(j) {
   const a = j.analysis, r = j.result;
-  $('#flags').innerHTML = (a.artifact_flags || []).map(f => `<span class="flag">${f.replace(/_/g, ' ')}</span>`).join('');
+  $('#flags').innerHTML = (a.artifact_flags || []).map(f => `<span class="flag">${esc(String(f).replace(/_/g, ' '))}</span>`).join('');
   const rows = [];
   function m(label, before, after, unit, goodDown, digits) {
     rows.push(`<div class="m"><div class="k">${label}</div><div class="v">${fmt(after, '', digits)}</div>${delta(after, before, unit, goodDown)}</div>`);
@@ -341,9 +361,9 @@ function show(j) {
   $('#timing').textContent = `mode ${r.mode} · duration ${r.duration_s}s · processing ${r.processing_s}s`;
   $('#player').src = '/api/jobs/' + jobId + '/download';
   $('#dl').href = '/api/jobs/' + jobId + '/download';
-  const srcName = (activeSid ? libName(activeSid) : (fileInput.files[0] ? fileInput.files[0].name : ''));
-  $('#nowPlaying').innerHTML = 'Now playing: <b>' + (srcName || '') + '</b> · ' + r.mode + ' / ' +
-    ($('#preset').value) + ' · restored';
+  const srcName = (activeSid ? libName(activeSid) : (pickedFile ? pickedFile.name : ''));
+  $('#nowPlaying').innerHTML = 'Now playing: <b>' + esc(srcName || '') + '</b> · ' + esc(r.mode) + ' / ' +
+    esc($('#preset').value) + ' · restored';
   $('#resultCard').classList.remove('hidden');
   go.disabled = false;
   loadLibrary();   // the processed upload just joined the library
@@ -351,8 +371,19 @@ function show(j) {
 }
 
 async function check() {
-  const r = await fetch('/api/jobs/' + jobId);
-  const j = await r.json();
+  let j;
+  try {
+    const r = await fetch('/api/jobs/' + jobId);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    j = await r.json();
+  } catch (e) {
+    if (++pollFails < 3) return;   // transient blip: keep polling
+    clearInterval(poll); pollFails = 0;
+    status.textContent = 'error: lost connection to the server (' + e.message + ')';
+    go.disabled = false;
+    return;
+  }
+  pollFails = 0;
   $('#bar').style.width = Math.round(j.progress * 100) + '%';
   status.textContent = j.status + (j.message ? ' — ' + j.message : '');
   if (j.status === 'done') { clearInterval(poll); show(j); }

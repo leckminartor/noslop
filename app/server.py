@@ -13,11 +13,11 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
-import soundfile as sf
 
 from . import __version__
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from .analysis import analyze_health
 
@@ -40,7 +40,7 @@ if sys.platform == "win32":
     asyncio.proactor_events._ProactorBasePipeTransport._call_connection_lost = \
         _silence_connection_reset(
             asyncio.proactor_events._ProactorBasePipeTransport._call_connection_lost)
-from .io import read_audio, write_audio
+from .io import probe_audio, read_audio, write_audio
 from .restoration import PRESETS, params_from_preset, profile_for, restore
 
 app = FastAPI(title="NoSlop", version=__version__)
@@ -53,6 +53,9 @@ LIBDIR = os.path.join(os.path.expanduser("~"), ".noslop", "library")
 os.makedirs(LIBDIR, exist_ok=True)
 LIB_INDEX = os.path.join(LIBDIR, "library.json")
 
+# serializes read-modify-write cycles on the library/history indexes
+_STORE_LOCK = threading.RLock()
+
 
 def _library_load() -> dict:
     """Read the library index from disk."""
@@ -63,9 +66,55 @@ def _library_load() -> dict:
         return {}
 
 
-def _library_save(lib: dict) -> None:
-    with open(LIB_INDEX, "w", encoding="utf-8") as f:
-        json.dump(lib, f, indent=1)
+def _write_json_atomic(path: str, obj: dict) -> None:
+    """Write JSON through a temp file + os.replace.
+
+    A crash or concurrent writer can then never leave a truncated index file.
+    """
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-",
+                               suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# hard cap for uploads: a 10-minute 24-bit stereo WAV is ~330 MB
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+
+
+async def _save_upload(file: UploadFile, path: str) -> None:
+    """Stream an upload to disk in chunks, enforcing MAX_UPLOAD_BYTES.
+
+    Streaming keeps a multi-hundred-MB file out of RAM; an oversized upload is
+    deleted again and rejected with 413 before it can fill the disk.
+    """
+    total = 0
+    try:
+        with open(path, "wb") as f:
+            while True:
+                chunk = await file.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        413, f"file too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+                f.write(chunk)
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
 
 
 def _file_sha256(path: str, chunk: int = 1 << 20) -> str:
@@ -95,25 +144,25 @@ def library_add(path: str, orig_name: str, sid: str) -> dict:
     removed when an entry already exists.
     """
     digest = _file_sha256(path)
-    lib = _library_load()
-    existing = _library_find_by_hash(lib, digest)
-    if existing:
-        os.remove(path)  # duplicate content - keep the first copy
-        return existing
-    info = sf.info(path)
+    sr, duration_s, fmt_name = probe_audio(path)
     entry = {
         "id": sid,
         "filename": os.path.basename(orig_name) or f"source_{sid}",
         "path": path,
-        "sr": info.samplerate,
-        "duration_s": round(info.frames / info.samplerate, 2),
-        "format": info.format,
+        "sr": sr,
+        "duration_s": round(duration_s, 2),
+        "format": fmt_name,
         "sha256": digest,
         "added": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    lib = _library_load()
-    lib[sid] = entry
-    _library_save(lib)
+    with _STORE_LOCK:  # single load, so the duplicate check sees a fresh index
+        lib = _library_load()
+        existing = _library_find_by_hash(lib, digest)
+        if existing:
+            os.remove(path)  # duplicate content - keep the first copy
+            return existing
+        lib[sid] = entry
+        _write_json_atomic(LIB_INDEX, lib)
     return entry
 
 
@@ -132,6 +181,23 @@ try:
 except Exception:
     _enhance = None
     AI_AVAILABLE = False
+
+# processing modes -> whether the optional AI stack (torch + demucs) is required
+MODES: dict[str, dict] = {
+    "dsp":     {"ai": False},
+    "derverb": {"ai": False},
+    "quality": {"ai": True},
+    "deep":    {"ai": True},
+    "dering":  {"ai": True},   # dering_ai uses the demucs residual as teacher
+    "polish":  {"ai": True},   # polish runs dering_ai internally
+}
+
+
+def _validate_mode(mode: str) -> None:
+    if mode not in MODES:
+        raise HTTPException(400, f"mode must be one of {list(MODES)}")
+    if MODES[mode]["ai"] and not AI_AVAILABLE:
+        raise HTTPException(400, "AI mode unavailable: install .venv with torch+demucs")
 
 
 @dataclass
@@ -175,7 +241,7 @@ def presets():
     return {"presets": list(PRESETS.keys()), "default": "standard",
             "version": __version__,
             "ai_available": AI_AVAILABLE,
-            "modes": ["dsp", "quality", "deep", "dering", "derverb", "polish"]}
+            "modes": list(MODES)}
 
 
 # ---------------- source library (reuse uploads across jobs) ----------------
@@ -195,8 +261,7 @@ async def library_upload(file: UploadFile = File(...)):
     sid = uuid.uuid4().hex[:12]
     ext = os.path.splitext(file.filename)[1] or ".wav"
     path = os.path.join(LIBDIR, f"{sid}{ext}")
-    with open(path, "wb") as f:
-        f.write(await file.read())
+    await _save_upload(file, path)
     try:
         entry = library_add(path, file.filename, sid)
     except Exception as e:
@@ -208,11 +273,12 @@ async def library_upload(file: UploadFile = File(...)):
 
 @app.delete("/api/library/{sid}")
 def library_delete(sid: str):
-    lib = _library_load()
-    e = lib.pop(sid, None)
-    if not e:
-        raise HTTPException(404, "not found")
-    _library_save(lib)
+    with _STORE_LOCK:
+        lib = _library_load()
+        e = lib.pop(sid, None)
+        if not e:
+            raise HTTPException(404, "not found")
+        _write_json_atomic(LIB_INDEX, lib)
     try:
         os.remove(e["path"])
     except OSError:
@@ -239,15 +305,12 @@ async def create_job_from_source(sid: str,
         raise HTTPException(404, "source not found in library")
     if preset not in PRESETS:
         raise HTTPException(400, f"preset must be one of {list(PRESETS)}")
-    if mode not in ("dsp", "quality", "deep", "dering", "derverb", "polish"):
-        raise HTTPException(400, "mode must be dsp|quality|deep|dering|derverb|polish")
-    if mode in ("quality", "deep") and not AI_AVAILABLE:
-        raise HTTPException(400, "AI mode unavailable: install .venv with torch+demucs")
+    _validate_mode(mode)
     jid = uuid.uuid4().hex[:12]
     job = Job(id=jid, filename=e["filename"], src_path=e["path"], preset=preset)
     job.mode = mode
     JOBS[jid] = job
-    return _start_job(job)
+    return await _start_job(job)
 
 
 # ---------------- classic single-shot upload job ----------------
@@ -261,17 +324,13 @@ async def create_job(file: UploadFile = File(...),
     re-processed with other modes/presets without re-uploading."""
     if preset not in PRESETS:
         raise HTTPException(400, f"preset must be one of {list(PRESETS)}")
-    if mode not in ("dsp", "quality", "deep", "dering", "derverb", "polish"):
-        raise HTTPException(400, "mode must be dsp|quality|deep|dering|derverb|polish")
-    if mode in ("quality", "deep") and not AI_AVAILABLE:
-        raise HTTPException(400, "AI mode unavailable: install .venv with torch+demucs")
+    _validate_mode(mode)
     jid = uuid.uuid4().hex[:12]
     # store the upload straight into the persistent library and process from there
     sid = uuid.uuid4().hex[:12]
     ext = os.path.splitext(file.filename)[1] or ".wav"
     src = os.path.join(LIBDIR, f"{sid}{ext}")
-    with open(src, "wb") as f:
-        f.write(await file.read())
+    await _save_upload(file, src)
     try:
         entry = library_add(src, file.filename, sid)
         # on duplicate content, library_add removed src and returned the existing
@@ -282,29 +341,34 @@ async def create_job(file: UploadFile = File(...),
     job = Job(id=jid, filename=file.filename, src_path=src, preset=preset)
     job.mode = mode
     JOBS[jid] = job
-    return _start_job(job)
+    return await _start_job(job)
 
 
-def _start_job(job: "Job") -> dict:
-    """Shared job kick-off: analyze source, then process in a worker thread."""
+async def _start_job(job: "Job") -> dict:
+    """Shared job kick-off: decode + analyze off the event loop, then process.
+
+    Decoding and analysis run in the threadpool so a long file does not block
+    every other request, and the decoded audio + 'before' health are handed to
+    the worker thread so neither decode nor analysis happens twice.
+    """
     job.status = "analyzing"; job.progress = 0.05; job.message = "reading audio"
     try:
-        x, sr, fmt = read_audio(job.src_path)
+        x, sr, fmt = await run_in_threadpool(read_audio, job.src_path)
+        before = await run_in_threadpool(analyze_health, x, sr)
     except Exception as e:
         job.status = "error"; job.error = f"cannot decode: {e}"
         return {"id": job.id, "status": "error"}
-    job.analysis = analyze_health(x, sr)
+    job.analysis = before
     job.message = f"decoded {fmt}, {len(x)/sr:.1f}s @ {sr} Hz"
     job.status = "processing"; job.progress = 0.2
-    threading.Thread(target=_process, args=(job,), daemon=True).start()
+    threading.Thread(target=_process, args=(job, x, sr, before),
+                     daemon=True).start()
     return {"id": job.id, "status": job.status, "analysis": job.analysis}
 
 
-def _process(job: Job):
+def _process(job: Job, x: np.ndarray, sr: int, before: dict):
     """Worker: DSP chunked restore, or AI enhance with progress callbacks."""
     try:
-        x, sr, fmt = read_audio(job.src_path)
-        job.message = f"decoded {fmt}, {len(x)/sr:.1f}s @ {sr} Hz"
         t0 = time.time()
         if job.mode == "dsp":
             params = params_from_preset(job.preset)
@@ -330,7 +394,9 @@ def _process(job: Job):
                 x, sr, rounds=prof.get("rounds", 1),
                 dering_spike_db=prof.get("dering_spike_db", 5.0),
                 dering_max_db=prof.get("dering_max_db", 8.0),
+                dering_passes=prof.get("dering_passes", 1),
                 derverb_margin_db_s=prof.get("derverb_margin_db_s", 45.0),
+                derverb_passes=prof.get("derverb_passes", 2),
                 progress_cb=lambda p, label: (setattr(job, "progress", 0.2 + 0.7 * p),
                                               setattr(job, "message", f"polish: {label}")))
             job.progress = 0.95
@@ -366,7 +432,6 @@ def _process(job: Job):
                 progress_cb=lambda p, label: (setattr(job, "progress", 0.2 + 0.7 * p),
                                               setattr(job, "message", f"AI: {label}")))
             job.progress = 0.95
-        before = analyze_health(x, sr)
         after = analyze_health(y.astype(np.float64), out_sr)
         out_path = os.path.join(WORKDIR, f"{job.id}_restored.wav")
         write_audio(out_path, y, out_sr, subtype="PCM_24")
@@ -414,8 +479,8 @@ def _history_load() -> dict:
 
 
 def _history_save(h: dict) -> None:
-    with open(HISTORY_INDEX, "w", encoding="utf-8") as f:
-        json.dump(h, f, indent=1)
+    with _STORE_LOCK:
+        _write_json_atomic(HISTORY_INDEX, h)
 
 
 def _history_record(job: "Job") -> None:
@@ -442,9 +507,10 @@ def _history_record(job: "Job") -> None:
             "hf_before": (r.get("before") or {}).get("hf_incoherence"),
             "hf_after": (r.get("after") or {}).get("hf_incoherence"),
         }
-        h = _history_load()
-        h.setdefault(sid, []).insert(0, entry)   # newest first
-        _history_save(h)
+        with _STORE_LOCK:
+            h = _history_load()
+            h.setdefault(sid, []).insert(0, entry)   # newest first
+            _history_save(h)
     except Exception:
         pass
 
@@ -476,16 +542,17 @@ def source_results(sid: str):
 @app.delete("/api/results")
 def results_clear():
     """Delete ALL historical result files + the history index (library untouched)."""
-    h = _history_load()
     n = 0
-    for sid, items in list(h.items()):
-        for e in items:
-            try:
-                os.remove(e["out_path"])
-                n += 1
-            except OSError:
-                pass
-    _history_save({})
+    with _STORE_LOCK:
+        h = _history_load()
+        for sid, items in list(h.items()):
+            for e in items:
+                try:
+                    os.remove(e["out_path"])
+                    n += 1
+                except OSError:
+                    pass
+        _history_save({})
     return {"ok": True, "deleted": n}
 
 
@@ -504,19 +571,20 @@ def result_download(jid: str):
 
 @app.delete("/api/results/{jid}")
 def result_delete(jid: str):
-    h = _history_load()
-    for sid, items in h.items():
-        for e in list(items):
-            if e["jid"] == jid:
-                items.remove(e)
-                try:
-                    os.remove(e["out_path"])
-                except OSError:
-                    pass
-                if not items:
-                    del h[sid]
-                _history_save(h)
-                return {"ok": True}
+    with _STORE_LOCK:
+        h = _history_load()
+        for sid, items in h.items():
+            for e in list(items):
+                if e["jid"] == jid:
+                    items.remove(e)
+                    try:
+                        os.remove(e["out_path"])
+                    except OSError:
+                        pass
+                    if not items:
+                        del h[sid]
+                    _history_save(h)
+                    return {"ok": True}
     raise HTTPException(404, "result not found")
 
 
