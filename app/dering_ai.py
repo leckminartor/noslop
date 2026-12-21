@@ -137,15 +137,16 @@ def apply_notch_curve(audio: np.ndarray, sr: int, gain_curve: np.ndarray,
     for c in range(x.shape[1]):
         spec, win, hop_, pad = stft(x[:, c], n_fft, hop)
         mag = np.abs(spec)
-        phase = np.exp(1j * np.angle(spec))
-        g = np.repeat(bin_gain[None, :], len(mag), axis=0)
+        # (1, bins) broadcasts over time: no full frames x bins copy of the curve
+        g = bin_gain[None, :]
         onsets = detect_transients(mag, hop, sr)
         if onsets.any():
             lift = np.zeros(len(mag))
             lift[onsets] = 1.0
             lift = lfilter([0.6], [1.0, -0.4], lift)
             g = np.maximum(g, np.clip(lift, 0, 1)[:, None])
-        y = istft(mag * g * phase, n_fft, hop, win, len(x[:, c]), pad)
+        # spec * gain keeps the original phase exactly (no angle/exp round-trip)
+        y = istft(spec * g, n_fft, hop, win, len(x[:, c]), pad)
         outs.append(y)
     y = np.stack(outs, axis=1) if x.shape[1] > 1 else outs[0]
     return y

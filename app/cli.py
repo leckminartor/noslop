@@ -80,7 +80,9 @@ def main(argv=None):
             y, out_sr, rep = polish(x, sr, rounds=pp.get("rounds", 1),
                                     dering_spike_db=pp.get("dering_spike_db", 6.0),
                                     dering_max_db=pp.get("dering_max_db", 8.0),
-                                    derverb_margin_db_s=pp.get("derverb_margin_db_s", 45.0))
+                                    dering_passes=pp.get("dering_passes", 1),
+                                    derverb_margin_db_s=pp.get("derverb_margin_db_s", 45.0),
+                                    derverb_passes=pp.get("derverb_passes", 2))
         else:
             print("enhancing (quality: demucs stems + conservative repair) ...")
             y, out_sr, rep = enhance(x, sr, use_ai=True, sbr=True,
@@ -102,7 +104,6 @@ def main(argv=None):
     from .io import read_audio, write_audio
     from .analysis import analyze_health
     from .restoration import params_from_preset, restore
-    from .loudness import match_loudness
 
     x, sr, fmt = read_audio(args.file)
     analysis = analyze_health(x, sr)

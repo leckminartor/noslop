@@ -95,19 +95,22 @@ PRESET_PROFILES = {
                  "derverb": {"margin_db_s": 60.0, "passes": 1},
                  "quality": {"residual_alpha": 0.35, "sbr_thresh": 0.40},
                  "polish":  {"rounds": 1, "dering_spike_db": 7.0, "dering_max_db": 6.0,
-                             "derverb_margin_db_s": 60.0},
+                             "dering_passes": 1, "derverb_margin_db_s": 60.0,
+                             "derverb_passes": 1},
                  "deep":    {"residual_alpha": 0.15, "sbr_thresh": 0.40}},
     "standard": {"dering": {"spike_db": 6.0, "max_db": 8.0, "passes": 1},
                  "derverb": {"margin_db_s": 45.0, "passes": 2},
                  "quality": {"residual_alpha": 0.25, "sbr_thresh": 0.35},
                  "polish":  {"rounds": 1, "dering_spike_db": 6.0, "dering_max_db": 8.0,
-                             "derverb_margin_db_s": 45.0},
+                             "dering_passes": 1, "derverb_margin_db_s": 45.0,
+                             "derverb_passes": 2},
                  "deep":    {"residual_alpha": 0.0, "sbr_thresh": 0.35}},
     "strong":   {"dering": {"spike_db": 5.0, "max_db": 10.0, "passes": 2},
                  "derverb": {"margin_db_s": 30.0, "passes": 3},
                  "quality": {"residual_alpha": 0.10, "sbr_thresh": 0.30},
                  "polish":  {"rounds": 2, "dering_spike_db": 5.0, "dering_max_db": 10.0,
-                             "derverb_margin_db_s": 30.0},
+                             "dering_passes": 2, "derverb_margin_db_s": 30.0,
+                             "derverb_passes": 3},
                  "deep":    {"residual_alpha": 0.0, "sbr_thresh": 0.30}},
 }
 
@@ -199,9 +202,15 @@ def _artifact_estimate(mag: np.ndarray, sr: int, hop: int, params: RestoreParams
 
 
 def _envelope_incoherence(mag: np.ndarray, params: RestoreParams, sr: int, hop: int,
-                          freqs: np.ndarray, window_s: float = 1.0) -> np.ndarray:
+                          freqs: np.ndarray, window_s: float = 1.0,
+                          chunk: int = 256) -> np.ndarray:
     """Per-bin fraction of envelope energy that is INCOHERENT with the octave-below
-    reference envelope. ~0 where HF follows the music, ~1 for band-copy noise beds."""
+    reference envelope. ~0 where HF follows the music, ~1 for band-copy noise beds.
+
+    Vectorized over bins (in chunks, to bound peak memory): reference envelopes
+    come from bin-axis prefix sums and the sliding correlation from frame-axis
+    prefix sums, so no Python loop runs per bin.
+    """
     n_frames, n_bins = mag.shape
     # smooth envelopes over ~60 ms
     k_env = max(3, int(round(0.06 * sr / hop)) | 1)
@@ -210,40 +219,47 @@ def _envelope_incoherence(mag: np.ndarray, params: RestoreParams, sr: int, hop: 
     if n_frames < W:
         W = n_frames | 1
     incoh = np.zeros(n_bins)
-    lo_max = int(params.hf_focus * 2.0 / (sr / n_bins / 2) ) if False else None
-    # bin index of hf_focus
+    # bin index of hf_focus; the reference window needs b // 2 >= 4
     f_lo_bin = int(params.hf_focus / (sr / 2) * (n_bins - 1))
-    for b in range(f_lo_bin, n_bins):
-        b_ref = b // 2
-        if b_ref < 4:
-            incoh[b] = 0.0
-            continue
-        # reference envelope: average over a small neighborhood below b/2
-        lo = max(2, b // 2 - b // 8)
-        hi = max(lo + 2, b // 2 + b // 8)
-        ref = env[:, lo:hi].mean(axis=1)
-        tgt = env[:, b]
-        # sliding correlation over W frames
-        cs = np.cumsum(np.concatenate([[0.0], tgt * ref]))
-        cs_t = np.cumsum(np.concatenate([[0.0], tgt]))
-        cs_r = np.cumsum(np.concatenate([[0.0], ref]))
-        cs_tt = np.cumsum(np.concatenate([[0.0], tgt ** 2]))
-        cs_rr = np.cumsum(np.concatenate([[0.0], ref ** 2]))
-        half = W // 2
-        idx0 = np.arange(n_frames)
-        lo_i = np.maximum(0, idx0 - half)
-        hi_i = np.minimum(n_frames, idx0 + half + 1)
-        n_ = (hi_i - lo_i).astype(float)
-        s_tr = cs[hi_i] - cs[lo_i]
-        s_t = cs_t[hi_i] - cs_t[lo_i]
-        s_r = cs_r[hi_i] - cs_r[lo_i]
-        s_tt = cs_tt[hi_i] - cs_tt[lo_i]
-        s_rr = cs_rr[hi_i] - cs_rr[lo_i]
+    b_start = max(8, f_lo_bin)
+    if b_start >= n_bins or n_frames < 2:
+        return np.zeros(n_bins)[None, :]
+
+    # reference envelope: average over a small neighborhood below b/2
+    cs_bins = np.cumsum(env, axis=1, dtype=np.float64)
+    cs_bins = np.concatenate([np.zeros((n_frames, 1)), cs_bins], axis=1)
+    b_idx = np.arange(b_start, n_bins)
+    b_ref = b_idx // 2
+    lo = np.maximum(2, b_ref - b_idx // 8)
+    hi = np.minimum(np.maximum(lo + 2, b_ref + b_idx // 8), n_bins)
+    ref = (cs_bins[:, hi] - cs_bins[:, lo]) / (hi - lo)[None, :]
+
+    # sliding correlation over W frames
+    half = W // 2
+    idx0 = np.arange(n_frames)
+    lo_i = np.maximum(0, idx0 - half)
+    hi_i = np.minimum(n_frames, idx0 + half + 1)
+    n_ = (hi_i - lo_i).astype(np.float64)[:, None]
+
+    def _win_sum(a: np.ndarray) -> np.ndarray:
+        p = np.concatenate([np.zeros((1, a.shape[1])),
+                            np.cumsum(a, axis=0, dtype=np.float64)], axis=0)
+        return p[hi_i] - p[lo_i]
+
+    for s in range(0, len(b_idx), chunk):
+        e = min(s + chunk, len(b_idx))
+        tgt = env[:, b_idx[s:e]].astype(np.float64)
+        r = ref[:, s:e]
+        s_tr = _win_sum(tgt * r)
+        s_t = _win_sum(tgt)
+        s_r = _win_sum(r)
+        s_tt = _win_sum(tgt * tgt)
+        s_rr = _win_sum(r * r)
         cov = s_tr / n_ - (s_t / n_) * (s_r / n_)
         vt = s_tt / n_ - (s_t / n_) ** 2
         vr = s_rr / n_ - (s_r / n_) ** 2
         corr = cov / np.sqrt(np.maximum(vt * vr, 1e-24))
-        incoh[b] = np.clip(1.0 - np.nanmean(corr), 0.0, 1.0)
+        incoh[b_start + s:b_start + e] = np.clip(1.0 - np.nanmean(corr, axis=0), 0.0, 1.0)
     # temporal smoothing across bins for stability (keep full length)
     k = 5
     kernel = np.ones(k) / k
@@ -282,7 +298,6 @@ def restore(audio: np.ndarray, sr: int, params: RestoreParams | None = None,
     for c in range(ch):
         spec, win, hop_, pad = stft(x[:, c], p.n_fft, hop)
         mag = np.abs(spec)
-        phase = np.exp(1j * np.angle(spec))
         art, rep = _artifact_estimate(mag, sr, hop, p, basis)
 
         # ---- transient detection FIRST (musical attacks are not artifacts)
@@ -310,7 +325,8 @@ def restore(audio: np.ndarray, sr: int, params: RestoreParams | None = None,
         # ---- temporal smoothing of the gain: fast attack, slow release
         g = _gate_smooth(g, attack=0.25, release=0.7)
 
-        spec_clean = (mag * g) * phase
+        # spec * gain keeps the original phase exactly (no angle/exp round-trip)
+        spec_clean = spec * g
         y = istft(spec_clean, p.n_fft, hop, win, len(x[:, c]), pad)
 
         if p.comb_strength > 0.05:

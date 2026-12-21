@@ -39,16 +39,10 @@ def stft(x: np.ndarray, n_fft: int = 2048, hop: int | None = None,
     xp = np.zeros(total)
     xp[n_fft:n_fft + n] = x
     frames = frame_signal(xp, n_fft, hop)
-    spec = np.fft.rfft(frames * w, axis=1)
+    # complex64: the spectra are the dominant arrays downstream, and float32
+    # resolution (~144 dB) is far below the noise floor of any real recording.
+    spec = np.fft.rfft(frames * w, axis=1).astype(np.complex64, copy=False)
     return spec, w, hop, n_fft
-
-
-def _ola_window_sum(n_frames: int, n_fft: int, hop: int, win: np.ndarray,
-                    out_len: int) -> np.ndarray:
-    wsum = np.zeros(out_len + n_fft)
-    for i in range(n_frames):
-        wsum[i * hop:i * hop + n_fft] += win ** 2
-    return wsum[:out_len]
 
 
 def istft(spec: np.ndarray, n_fft: int, hop: int, win: np.ndarray,

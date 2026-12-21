@@ -75,7 +75,7 @@ def polish(audio: np.ndarray, sr: int,
         # ---- stage B: tail limiter (skipped when the input is already dry)
         if not dry_skip:
             cur, rep_v = derverb(cur, cur_sr, margin_db_s=derverb_margin_db_s,
-                                 passes=2)
+                                 passes=max(1, int(derverb_passes)))
         else:
             rep_v = {"out_sr": cur_sr, "loudness_compensation_db": None}
         if r_i == 0 and not dry_skip:
