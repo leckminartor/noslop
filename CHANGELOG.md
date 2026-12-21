@@ -7,14 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
 ### Added
-- **AI-echo tail suppressor** (`app/derverb.py`): detects and shortens the bright
-  metallic 'AI reverb' hang. Self-calibrating: the mix's own 1-2 kHz anchor band
-  defines plausible decay; a causal limiter enforces anchor_slope - margin (backstop
-  -35 dB/s) on HF tails. Iterative (2-3 passes converge toward the dry reference).
-  Benchmark: synthetic bright tail -5.0 -> -10.7 dB tail/peak (dry -11.9), slope
-  -26 -> -64 dB/s; MP3 demo -11.5 -> -13.9 dB. Onsets 1.00, LUFS neutral.
-  Available as CLI `enhance --mode derverb` and server mode `derverb`.
+- `probe_audio()` in `app/io.py`: reads file metadata via ffprobe without
+  decoding the audio, plus surfaced (non-silent) ffmpeg fallback errors.
+  Covered by the new `tests/test_io.py`.
+
+### Changed
+- STFT spectra are `complex64` end-to-end (halves intermediate memory); the
+  envelope coherence check in `restoration.py` is vectorized with bounded
+  chunk memory; `polish` supports explicit `--dering-passes` /
+  `--derverb-passes`.
+- Server: uploads are streamed with a 512 MB cap (a hard `413` instead of a
+  hang), the results index is written atomically under a lock, decode/analyze
+  run in worker threads instead of the event loop, and the accepted
+  processing modes are validated in one place.
+- Web UI: all API strings render XSS-escaped, drag & drop uploads work
+  reliably again and result polling survives transient failures.
+- Build: version now lives only in `app/__init__.py` (loaded dynamically),
+  pytest config added, `uv.lock` tracked and scratch artifacts are ignored.
+
+### Documentation
+- The `derverb` release notes that sat under `[Unreleased]` were backfilled
+  into the `[0.3.0]` section — the feature shipped with v0.3.0 (commit 8aa533c).
 
 ## [0.3.0] - 2026-09-18
 
@@ -24,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   download and delete individual results. Survives app restarts. New endpoints:
   `GET /api/source/{id}/results`, `GET /api/results/{jid}/download`,
   `DELETE /api/results/{jid}`.
+
+### Added (late entry — backfilled 21.12.2026, shipped with v0.3.0)
+
+- **AI-echo tail suppressor** (`app/derverb.py`): detects and shortens the bright
+  metallic 'AI reverb' hang. Self-calibrating: the mix's own 1-2 kHz anchor band
+  defines plausible decay; a causal limiter enforces anchor_slope - margin (backstop
+  -35 dB/s) on HF tails. Iterative (2-3 passes converge toward the dry reference).
+  Benchmark: synthetic bright tail -5.0 -> -10.7 dB tail/peak (dry -11.9), slope
+  -26 -> -64 dB/s; MP3 demo -11.5 -> -13.9 dB. Onsets 1.00, LUFS neutral.
+  Available as CLI `enhance --mode derverb` and server mode `derverb`.
 
 ## [0.2.2] - 2026-09-18
 
