@@ -16,3 +16,8 @@ __pycache__/
 install_web_deps.bat
 run_*.py
 *_check/
+
+# scratch + build artifacts
+.venv_a2sb/
+_a2sb_*
+*.egg-info/

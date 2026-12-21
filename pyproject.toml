@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "noslop"
-version = "0.1.0"
+# single source of truth: app/__init__.py __version__
+dynamic = ["version"]
 description = "Measured, verifiable removal of AI-music codec artifacts (RVQ residuals, sizzle, metallic ringing)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,3 +30,9 @@ noslop = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "app.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
